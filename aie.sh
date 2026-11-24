@@ -15,9 +15,17 @@ EOF
 
 main() {
     if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then
-        usage
+        usage >&2
         exit 1
     fi
+
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+    esac
 }
 
 main
