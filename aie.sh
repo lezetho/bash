@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 readonly app_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-readonly icon_dir="${XDG_DATA_HOME:-$HOME/.local/share/icons/hicolor}"
+readonly icon_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
 readonly install_dir="${XDG_DATA_HOME:-$HOME/.local/share}/appimages"
 
 info() { printf '\033[1;34m::\033[0m %s\n' "$*"; }
