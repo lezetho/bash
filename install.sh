@@ -2,16 +2,32 @@
 set -eu
 
 base_url="${SCRIPTS_BASE_URL:-https://raw.githubusercontent.com/lezetho/bash/main}"
-bin_dir="${SCRIPTS_BIN_DIR:-$HOME/.local/bin}"
-completion_dir="${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
 
-items='aie|aie|Turn any AppImage into a desktop app|aie.sh|1|completion'
+is_root=0
+target_user=""
+user_home="$HOME"
+
+if [ "$(id -u)" -eq 0 ]; then
+    is_root=1
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        target_user="$SUDO_USER"
+        user_home="$(getent passwd "$target_user" | cut -d: -f6)"
+        [ -n "$user_home" ] || user_home="$HOME"
+    fi
+fi
+
+bin_dir="${SCRIPTS_BIN_DIR:-$user_home/.local/bin}"
+completion_dir="${XDG_DATA_HOME:-$user_home/.local/share}/bash-completion/completions"
+
+items='aie|aie|Turn any AppImage into a desktop app|aie.sh|1|completion
+cloudflared|cloudflared|Cloudflare Tunnel client|cloudflared.sh|0|root,run'
 
 selected=""
 notice=""
 requested=""
 install_all=0
 install_defaults=0
+installed_user_script=0
 cursor=1
 count=0
 block=0
@@ -54,12 +70,14 @@ cleanup() {
 
 usage() {
     printf 'Usage: curl -fsSL <url>/install.sh | sh\n'
-    printf '       curl -fsSL <url>/install.sh | sh -s -- [options] [script...]\n\n'
+    printf '       curl -fsSL <url>/install.sh | sh -s -- [options] [script...]\n'
+    printf '       curl -fsSL <url>/install.sh | sudo sh\n\n'
     printf 'Options:\n'
     printf '    -l, --list   List available scripts\n'
-    printf '    -a, --all    Install every script without asking\n'
+    printf '    -a, --all    Install every available script without asking\n'
     printf '    -y, --yes    Install the preselected scripts without asking\n'
-    printf '    -h, --help   Show this message\n'
+    printf '    -h, --help   Show this message\n\n'
+    printf 'Some scripts require sudo and are unavailable without it.\n'
 }
 
 fail() {
@@ -69,13 +87,21 @@ fail() {
 
 tilde() {
     case "$1" in
-        "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+        "$user_home"/*) printf '~/%s' "${1#"$user_home"/}" ;;
         *) printf '%s' "$1" ;;
     esac
 }
 
 have_tty() {
     ( : </dev/tty ) 2>/dev/null
+}
+
+as_user() {
+    if [ -n "$target_user" ]; then
+        sudo -u "$target_user" -H "$@"
+    else
+        "$@"
+    fi
 }
 
 item_ids() {
@@ -90,6 +116,25 @@ item_id_at() {
     item_ids | sed -n "${1}p"
 }
 
+has_option() {
+    case ",$(item_field "$1" 6)," in
+        *",$2,"*) return 0 ;;
+    esac
+    return 1
+}
+
+is_available() {
+    [ "$is_root" -eq 1 ] || ! has_option "$1" root
+}
+
+available_ids() {
+    for available_id in $(item_ids); do
+        if is_available "$available_id"; then
+            printf '%s\n' "$available_id"
+        fi
+    done
+}
+
 is_selected() {
     case " $selected " in
         *" $1 "*) return 0 ;;
@@ -98,17 +143,17 @@ is_selected() {
 }
 
 all_selected() {
-    [ "$(printf '%s\n' "$selected" | wc -w | tr -d ' ')" -eq "$count" ]
+    [ "$(printf '%s\n' "$selected" | wc -w | tr -d ' ')" -eq "$(available_ids | wc -l | tr -d ' ')" ]
 }
 
 select_all() {
-    selected="$(item_ids | tr '\n' ' ')"
+    selected="$(available_ids | tr '\n' ' ')"
     selected="${selected% }"
 }
 
 select_defaults() {
     selected=""
-    for default_id in $(item_ids); do
+    for default_id in $(available_ids); do
         if [ "$(item_field "$default_id" 5)" = "1" ]; then
             selected="${selected:+$selected }$default_id"
         fi
@@ -149,6 +194,7 @@ draw_items() {
     index=0
     printf '%s\n' "$items" | while IFS='|' read -r id label desc rest; do
         index=$((index + 1))
+        label="$(printf '%-11s' "$label")"
 
         if is_selected "$id"; then
             box="${green}◼${reset}"
@@ -156,7 +202,14 @@ draw_items() {
             box="${dim}◻${reset}"
         fi
 
-        if [ "$index" -eq "$cursor" ]; then
+        if ! is_available "$id"; then
+            if [ "$index" -eq "$cursor" ]; then
+                hint="${reset}${yellow}(requires sudo)"
+            else
+                hint="(requires sudo)"
+            fi
+            printf '%s│  ◻ %s  %s %s%s\n' "$dim" "$label" "$desc" "$hint" "$reset"
+        elif [ "$index" -eq "$cursor" ]; then
             printf '%s│%s  %s %s%s%s%s  %s%s%s\n' "$dim" "$reset" "$box" "$bold" "$cyan" "$label" "$reset" "$dim" "$desc" "$reset"
         else
             printf '%s│%s  %s %s  %s%s%s\n' "$dim" "$reset" "$box" "$label" "$dim" "$desc" "$reset"
@@ -207,7 +260,12 @@ select_items() {
                 fi
                 ;;
             " ")
-                toggle "$(item_id_at "$cursor")"
+                current="$(item_id_at "$cursor")"
+                if is_available "$current"; then
+                    toggle "$current"
+                else
+                    notice="$current needs sudo: rerun with | sudo sh"
+                fi
                 ;;
             a)
                 if all_selected; then
@@ -248,13 +306,42 @@ fetch() {
     fi
 }
 
+report() {
+    printf '%s│%s  %s✓%s %s %s→ %s%s\n' "$dim" "$reset" "$green" "$reset" "$1" "$dim" "$(tilde "$2")" "$reset"
+}
+
+run_installer() {
+    printf '%s│%s  %s…%s Installing %s, this can take a minute\n' "$dim" "$reset" "$cyan" "$reset" "$1"
+
+    log="$(mktemp)"
+    if ! sh "$2" </dev/null >"$log" 2>&1; then
+        cat "$log" >&2
+        rm -f "$log" "$2"
+        fail "Failed to install $1"
+    fi
+    rm -f "$log"
+
+    report "$1" "$(command -v "$1" || printf '/usr/local/bin/%s' "$1")"
+}
+
+install_command() {
+    as_user mkdir -p "$bin_dir"
+    chmod 0644 "$2"
+    as_user install -m 0755 "$2" "$bin_dir/$1"
+    installed_user_script=1
+
+    report "$1" "$bin_dir/$1"
+
+    if has_option "$1" completion; then
+        as_user mkdir -p "$completion_dir"
+        as_user sh -c '"$1" --completion >"$2"' sh "$bin_dir/$1" "$completion_dir/$1"
+        report "$1 completion" "$completion_dir/$1"
+    fi
+}
+
 install_script() {
     script_id="$1"
-    script_path="$(item_field "$script_id" 4)"
-    script_options="$(item_field "$script_id" 6)"
-    script_url="$base_url/$script_path"
-
-    mkdir -p "$bin_dir"
+    script_url="$base_url/$(item_field "$script_id" 4)"
 
     tmp="$(mktemp)"
     if ! fetch "$script_url" "$tmp"; then
@@ -267,18 +354,13 @@ install_script() {
         fail "Downloaded file is not a script: $script_url"
     fi
 
-    install -m 0755 "$tmp" "$bin_dir/$script_id"
+    if has_option "$script_id" run; then
+        run_installer "$script_id" "$tmp"
+    else
+        install_command "$script_id" "$tmp"
+    fi
+
     rm -f "$tmp"
-
-    printf '%s│%s  %s✓%s %s %s→ %s%s\n' "$dim" "$reset" "$green" "$reset" "$script_id" "$dim" "$(tilde "$bin_dir/$script_id")" "$reset"
-
-    case ",$script_options," in
-        *,completion,*)
-            mkdir -p "$completion_dir"
-            "$bin_dir/$script_id" --completion >"$completion_dir/$script_id"
-            printf '%s│%s  %s✓%s %s completion %s→ %s%s\n' "$dim" "$reset" "$green" "$reset" "$script_id" "$dim" "$(tilde "$completion_dir/$script_id")" "$reset"
-            ;;
-    esac
 }
 
 install_selected() {
@@ -288,12 +370,14 @@ install_selected() {
         install_script "$id"
     done
 
-    case ":$PATH:" in
-        *":$bin_dir:"*) ;;
-        *)
-            printf '%s│%s  %s!%s %s is not in your PATH\n' "$dim" "$reset" "$yellow" "$reset" "$(tilde "$bin_dir")"
-            ;;
-    esac
+    if [ "$installed_user_script" -eq 1 ] && [ -z "$target_user" ]; then
+        case ":$PATH:" in
+            *":$bin_dir:"*) ;;
+            *)
+                printf '%s│%s  %s!%s %s is not in your PATH\n' "$dim" "$reset" "$yellow" "$reset" "$(tilde "$bin_dir")"
+                ;;
+        esac
+    fi
 
     printf '%s│%s\n' "$dim" "$reset"
     printf '%s└%s  %sDone.%s\n' "$dim" "$reset" "$green" "$reset"
@@ -301,6 +385,9 @@ install_selected() {
 
 list_scripts() {
     printf '%s\n' "$items" | while IFS='|' read -r id label desc rest; do
+        if has_option "$id" root; then
+            desc="$desc (requires sudo)"
+        fi
         printf '%-16s %s\n' "$id" "$desc"
     done
 }
@@ -333,6 +420,9 @@ main() {
         if [ -z "$(item_field "$id" 1)" ]; then
             fail "Unknown script: $id (available: $(item_ids | tr '\n' ' ' | sed 's/ $//'))"
         fi
+        if ! is_available "$id"; then
+            fail "$id requires sudo: curl -fsSL $base_url/install.sh | sudo sh -s -- $id"
+        fi
     done
 
     printf '%s┌%s  %sscripts installer%s\n' "$dim" "$reset" "$bold" "$reset"
@@ -342,6 +432,11 @@ main() {
         selected="$requested"
     elif [ "$install_all" -eq 1 ]; then
         select_all
+        for id in $(item_ids); do
+            if ! is_available "$id"; then
+                printf '%s│%s  %s!%s Skipping %s (requires sudo)\n' "$dim" "$reset" "$yellow" "$reset" "$id"
+            fi
+        done
     elif [ "$install_defaults" -eq 1 ]; then
         select_defaults
     elif have_tty; then
